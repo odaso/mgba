@@ -46,6 +46,17 @@ const ALU_OPERATIONS: [Alu; 8] = [
 ];
 
 impl Cpu {
+    /// Register values left by the DMG boot ROM at the cartridge entry point.
+    pub fn dmg_after_boot() -> Self {
+        Self {
+            pc: 0x100,
+            sp: 0xfffe,
+            flags: Flags::from_register(0xb0),
+            registers: [0, 0x13, 0, 0xd8, 1, 0x4d, 0, 1],
+            ..Self::default()
+        }
+    }
+
     fn hl(&self) -> u16 {
         u16::from_be_bytes([self.registers[4], self.registers[5]])
     }
@@ -145,6 +156,92 @@ impl Cpu {
                     self.registers[pair * 2 + 1] = low;
                 }
             }
+            0x03 | 0x0b | 0x13 | 0x1b | 0x23 | 0x2b | 0x33 | 0x3b => {
+                let pair = usize::from(opcode >> 4) * 2;
+                let value = if pair == 6 {
+                    self.sp
+                } else {
+                    u16::from_be_bytes([self.registers[pair], self.registers[pair + 1]])
+                };
+                let next = if opcode & 8 == 0 {
+                    value.wrapping_add(1)
+                } else {
+                    value.wrapping_sub(1)
+                };
+                bus.idle();
+                if pair == 6 {
+                    self.sp = next;
+                } else {
+                    [self.registers[pair], self.registers[pair + 1]] = next.to_be_bytes();
+                }
+            }
+            0x04 | 0x05 | 0x0c | 0x0d | 0x14 | 0x15 | 0x1c | 0x1d | 0x24 | 0x25 | 0x2c | 0x2d
+            | 0x34 | 0x35 | 0x3c | 0x3d => {
+                let old = self.read_operand(bus, dest);
+                let operation = if opcode & 1 == 0 {
+                    Alu::Add
+                } else {
+                    Alu::Subtract
+                };
+                let (value, flags) = accumulator(operation, old, 1, self.flags);
+                self.flags = Flags::from_register(
+                    (flags.register() & 0xe0) | (self.flags.register() & 0x10),
+                );
+                self.write_operand(bus, dest, value);
+            }
+            0x07 | 0x0f | 0x17 | 0x1f => {
+                let (value, flags) = prefixed(opcode & 0x18, self.registers[7], self.flags);
+                self.registers[7] = value;
+                self.flags = Flags::from_register(flags.register() & 0x10);
+            }
+            0x09 | 0x19 | 0x29 | 0x39 => {
+                let pair = usize::from(opcode >> 4) * 2;
+                let lhs = self.hl();
+                let rhs = if pair == 6 {
+                    self.sp
+                } else {
+                    u16::from_be_bytes([self.registers[pair], self.registers[pair + 1]])
+                };
+                let (sum, carry) = lhs.overflowing_add(rhs);
+                let half = (lhs & 0xfff) + (rhs & 0xfff) > 0xfff;
+                bus.idle();
+                [self.registers[4], self.registers[5]] = sum.to_be_bytes();
+                self.flags = Flags::from_register(
+                    (self.flags.register() & 0x80) | (u8::from(half) << 5) | (u8::from(carry) << 4),
+                );
+            }
+            0x27 => {
+                let flags = self.flags.register();
+                let subtract = flags & 0x40 != 0;
+                let mut carry = flags & 0x10 != 0;
+                let mut a = self.registers[7];
+                if subtract {
+                    if carry {
+                        a = a.wrapping_sub(0x60);
+                    }
+                    if flags & 0x20 != 0 {
+                        a = a.wrapping_sub(6);
+                    }
+                } else {
+                    carry |= a > 0x99;
+                    if flags & 0x20 != 0 || a & 15 > 9 {
+                        a = a.wrapping_add(6);
+                    }
+                    if carry {
+                        a = a.wrapping_add(0x60);
+                    }
+                }
+                self.registers[7] = a;
+                self.flags = Flags::from_register(
+                    (u8::from(a == 0) << 7) | (flags & 0x40) | (u8::from(carry) << 4),
+                );
+            }
+            0x2f => {
+                self.registers[7] = !self.registers[7];
+                self.flags = Flags::from_register(self.flags.register() | 0x60);
+            }
+            0x37 => self.flags = Flags::from_register((self.flags.register() & 0x80) | 0x10),
+            0x3f => self.flags = Flags::from_register((self.flags.register() ^ 0x10) & 0x90),
             0x02 | 0x0a | 0x12 | 0x1a | 0x22 | 0x2a | 0x32 | 0x3a => {
                 let pair = usize::from((opcode >> 4).min(2)) * 2;
                 let address = u16::from_be_bytes([self.registers[pair], self.registers[pair + 1]]);
@@ -272,6 +369,19 @@ impl Cpu {
                     bus.write(address, self.registers[7]);
                 } else {
                     self.registers[7] = bus.read(address);
+                }
+            }
+            0xe8 | 0xf8 => {
+                let offset = self.fetch(bus);
+                let (_, flags) = accumulator(Alu::Add, self.sp as u8, offset, self.flags);
+                self.flags = Flags::from_register(flags.register() & 0x30);
+                let sum = self.sp.wrapping_add_signed(i16::from(offset as i8));
+                bus.idle();
+                if opcode == 0xe8 {
+                    bus.idle();
+                    self.sp = sum;
+                } else {
+                    [self.registers[4], self.registers[5]] = sum.to_be_bytes();
                 }
             }
             0xe9 => self.pc = self.hl(),
