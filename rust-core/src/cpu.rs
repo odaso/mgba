@@ -13,6 +13,12 @@ pub trait Bus {
     /// Enabled and requested interrupt lines, without consuming a cycle.
     fn pending_interrupts(&self) -> u8;
     fn acknowledge_interrupt(&mut self, line: u8);
+    fn stop(&mut self) -> bool {
+        true
+    }
+    fn stop_wake_requested(&self) -> bool {
+        false
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -25,6 +31,7 @@ pub struct Cpu {
     ime: bool,
     enable_ime_after_next_instruction: bool,
     halted: bool,
+    stopped: bool,
     halt_bug: bool,
 }
 
@@ -54,6 +61,59 @@ impl Cpu {
             flags: Flags::from_register(0xb0),
             registers: [0, 0x13, 0, 0xd8, 1, 0x4d, 0, 1],
             ..Self::default()
+        }
+    }
+
+    pub fn cgb_after_boot() -> Self {
+        Self {
+            pc: 0x100,
+            sp: 0xfffe,
+            flags: Flags::from_register(0x80),
+            registers: [0, 0, 0xff, 0x56, 0, 0x0d, 0, 0x11],
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn snapshot(&self) -> [u8; 14] {
+        let [pc_low, pc_high] = self.pc.to_le_bytes();
+        let [sp_low, sp_high] = self.sp.to_le_bytes();
+        let mut bytes = [
+            pc_low,
+            pc_high,
+            sp_low,
+            sp_high,
+            self.flags.register(),
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ];
+        bytes[5..13].copy_from_slice(&self.registers);
+        bytes[13] = u8::from(self.ime)
+            | u8::from(self.enable_ime_after_next_instruction) << 1
+            | u8::from(self.halted) << 2
+            | u8::from(self.halt_bug) << 3
+            | u8::from(self.stopped) << 4;
+        bytes
+    }
+
+    pub(crate) fn from_snapshot(bytes: [u8; 14]) -> Self {
+        let control = bytes[13];
+        Self {
+            pc: u16::from_le_bytes([bytes[0], bytes[1]]),
+            sp: u16::from_le_bytes([bytes[2], bytes[3]]),
+            flags: Flags::from_register(bytes[4]),
+            registers: bytes[5..13].try_into().unwrap(),
+            ime: control & 1 != 0,
+            enable_ime_after_next_instruction: control & 2 != 0,
+            halted: control & 4 != 0,
+            halt_bug: control & 8 != 0,
+            stopped: control & 16 != 0,
         }
     }
 
@@ -113,6 +173,12 @@ impl Cpu {
     }
 
     pub fn step(&mut self, bus: &mut impl Bus) -> Result<(), UnsupportedOpcode> {
+        if self.stopped {
+            if !bus.stop_wake_requested() {
+                return Ok(());
+            }
+            self.stopped = false;
+        }
         let pending = bus.pending_interrupts() & 0x1f;
         if pending != 0 {
             self.halted = false;
@@ -146,6 +212,10 @@ impl Cpu {
         let dest = usize::from((opcode >> 3) & 7);
         match opcode {
             0x00 => {}
+            0x10 => {
+                self.fetch(bus);
+                self.stopped = bus.stop();
+            }
             0x01 | 0x11 | 0x21 | 0x31 => {
                 let [high, low] = self.fetch_address(bus).to_be_bytes();
                 let pair = usize::from(opcode >> 4);
