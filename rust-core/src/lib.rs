@@ -4,4 +4,5 @@
 
 pub mod cpu;
 pub mod dmg;
+pub mod gba;
 pub mod sm83;

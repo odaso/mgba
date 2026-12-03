@@ -19,8 +19,13 @@ The demo writes its generated cartridge and rendered framebuffer. It starts
 at the post-boot entry point. The current renderer covers background tiles
 without mid-scanline timing. Sprites, window, input, audio, cartridge banking,
 and the remaining device timing are pending. The Brick and browser still use
-the production emulator. Game Boy Advance also needs its own ARM7TDMI core
-and peripherals.
+the production emulator. The GBA prototype has a separate ARM-state instruction subset and Mode 3
+framebuffer. It runs a generated cartridge that writes RGB15 pixels to VRAM.
+Thumb, interrupts, audio, other video modes and cartridge saves remain pending.
+
+```sh
+cargo run --manifest-path rust-core/Cargo.toml --example gba_demo -- /tmp/mgba-rust-gba
+```
 
 Runtime integration will use a resume snapshot per ROM. Starting fresh will
 clear that snapshot while preserving battery-backed in-game saves.
