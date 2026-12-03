@@ -2,10 +2,13 @@
 // Copyright (c) 2013-2016 Jeffrey Pfau.
 // SPDX-License-Identifier: MPL-2.0
 
+extern crate alloc;
+use alloc::{boxed::Box, vec};
+
 pub const WIDTH: usize = 240;
 pub const HEIGHT: usize = 160;
 const ROM_BASE: u32 = 0x0800_0000;
-const VRAM_BASE: u32 = 0x0600_0000;
+const PAGE_HALFWORDS: usize = 0xa000 / 2;
 const DISPLAY_CONTROL: u32 = 0x0400_0000;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -14,14 +17,17 @@ pub struct UnsupportedInstruction {
     pub instruction: u32,
 }
 
-/// Minimal ARM/Thumb GBA machine for running Mode 3 test cartridges.
+/// Minimal ARM/Thumb GBA machine for running bitmap test cartridges.
 pub struct Gba<'rom> {
     rom: &'rom [u8],
     registers: [u32; 16],
     flags: Flags,
     thumb: bool,
     dispcnt: u16,
-    vram: [u16; WIDTH * HEIGHT],
+    vram: Box<[u16]>,
+    palette: [u16; 512],
+    ewram: Box<[u16]>,
+    iwram: Box<[u16]>,
 }
 
 #[derive(Default)]
@@ -87,7 +93,10 @@ impl<'rom> Gba<'rom> {
             flags: Flags::default(),
             thumb: false,
             dispcnt: 0,
-            vram: [0; WIDTH * HEIGHT],
+            vram: vec![0; 96 * 1024 / 2].into_boxed_slice(),
+            palette: [0; 512],
+            ewram: vec![0; 256 * 1024 / 2].into_boxed_slice(),
+            iwram: vec![0; 32 * 1024 / 2].into_boxed_slice(),
         })
     }
 
@@ -102,14 +111,31 @@ impl<'rom> Gba<'rom> {
             self.dispcnt = value;
             return true;
         }
-        let Some(index) = (address & !1).checked_sub(VRAM_BASE) else {
+        let Some((region, index)) = memory_index(address) else {
             return false;
         };
-        let Some(pixel) = self.vram.get_mut((index / 2) as usize) else {
-            return false;
-        };
-        *pixel = value;
+        match region {
+            2 => self.ewram[index] = value,
+            3 => self.iwram[index] = value,
+            5 => self.palette[index] = value & 0x7fff,
+            6 => self.vram[index] = value,
+            _ => unreachable!(),
+        }
         true
+    }
+
+    fn read_halfword(&self, address: u32) -> Option<u16> {
+        if address == DISPLAY_CONTROL {
+            return Some(self.dispcnt);
+        }
+        let (region, index) = memory_index(address)?;
+        Some(match region {
+            2 => self.ewram[index],
+            3 => self.iwram[index],
+            5 => self.palette[index],
+            6 => self.vram[index],
+            _ => unreachable!(),
+        })
     }
 
     pub fn program_counter(&self) -> u32 {
@@ -117,7 +143,55 @@ impl<'rom> Gba<'rom> {
     }
 
     pub fn framebuffer(&self) -> Option<&[u16; WIDTH * HEIGHT]> {
-        (self.dispcnt & 0x0487 == 0x0403).then_some(&self.vram)
+        if self.dispcnt & 0x0487 != 0x0403 {
+            return None;
+        }
+        self.vram[..WIDTH * HEIGHT].try_into().ok()
+    }
+
+    /// Render the bitmap background with the default, untransformed BG2
+    /// coordinates. Sprite composition and affine registers are separate.
+    pub fn render_bitmap(&self, output: &mut [u16; WIDTH * HEIGHT]) -> bool {
+        let backdrop = self.palette[0];
+        if self.dispcnt & 0x0080 != 0 {
+            output.fill(0x7fff);
+            return true;
+        }
+        let mode = self.dispcnt & 7;
+        if !(3..=5).contains(&mode) {
+            return false;
+        }
+        if self.dispcnt & 0x0400 == 0 {
+            output.fill(backdrop);
+            return true;
+        }
+        let page = if self.dispcnt & 0x0010 == 0 {
+            0
+        } else {
+            PAGE_HALFWORDS
+        };
+        match mode {
+            3 => output.copy_from_slice(&self.vram[..WIDTH * HEIGHT]),
+            4 => {
+                for (index, pair) in output.chunks_exact_mut(2).enumerate() {
+                    let [left, right] = self.vram[page + index].to_le_bytes();
+                    pair[0] = self.palette[usize::from(left)];
+                    pair[1] = self.palette[usize::from(right)];
+                }
+            }
+            5 => {
+                output.fill(backdrop);
+                for (y, row) in output.chunks_exact_mut(WIDTH).take(128).enumerate() {
+                    let start = page + y * 160;
+                    row[..160].copy_from_slice(&self.vram[start..start + 160]);
+                }
+            }
+            _ => unreachable!(),
+        }
+        for pixel in output {
+            *pixel &= 0x7fff;
+        }
+        true
     }
 
     pub fn step(&mut self) -> Result<(), UnsupportedInstruction> {
@@ -268,10 +342,14 @@ impl<'rom> Gba<'rom> {
                 let literal = (pipeline_pc & !3).wrapping_add((opcode & 255) * 4);
                 self.registers[rd] = self.read_rom(literal).ok_or(unsupported)?;
             }
-            0x8000..=0x87ff => {
+            0x8000..=0x8fff => {
                 let base = self.registers[((opcode >> 3) & 7) as usize];
                 let location = base.wrapping_add(((opcode >> 6) & 31) * 2);
-                if !self.write_halfword(location, self.registers[(opcode & 7) as usize] as u16) {
+                let rd = (opcode & 7) as usize;
+                if opcode & 0x0800 != 0 {
+                    self.registers[rd] =
+                        u32::from(self.read_halfword(location).ok_or(unsupported)?);
+                } else if !self.write_halfword(location, self.registers[rd] as u16) {
                     return Err(unsupported);
                 }
             }
@@ -288,5 +366,98 @@ impl<'rom> Gba<'rom> {
         }
         self.registers[15] = next;
         Ok(())
+    }
+}
+
+fn memory_index(address: u32) -> Option<(u32, usize)> {
+    let region = address >> 24;
+    let offset = address as usize;
+    let byte = match region {
+        2 => offset & 0x3ffff,
+        3 => offset & 0x7fff,
+        5 => offset & 0x3ff,
+        6 => {
+            let mirrored = offset & 0x1ffff;
+            if mirrored >= 0x18000 {
+                mirrored - 0x8000
+            } else {
+                mirrored
+            }
+        }
+        _ => return None,
+    };
+    Some((region, byte / 2))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_word(rom: &mut [u8], offset: usize, word: u32) {
+        rom[offset..offset + 4].copy_from_slice(&word.to_le_bytes());
+    }
+
+    #[test]
+    fn cartridge_selects_bitmap_pages_and_palette() {
+        let mut rom = [0; 512];
+        rom[0xb2] = 0x96;
+        write_word(&mut rom, 0, 0xea00_002e); // B $080000c0
+        let writes = [
+            (0x0500_0000, 0x4210),
+            (0x0500_0002, 0x001f),
+            (0x0500_0004, 0x03e0),
+            (0x0600_0000, 0x0201),
+            (0x0600_a000, 0x0102),
+            (DISPLAY_CONTROL, 0x0404),
+            (DISPLAY_CONTROL, 0x0414),
+            (0x0600_a000, 0x7c00),
+            (DISPLAY_CONTROL, 0x0415),
+        ];
+        for (index, (address, value)) in writes.into_iter().enumerate() {
+            let code = 0xc0 + index * 12;
+            let data = 0x140 + index * 8;
+            write_word(&mut rom, code, 0xe59f_0000 | ((data - code - 8) as u32));
+            write_word(&mut rom, code + 4, 0xe59f_1000 | ((data - code - 8) as u32));
+            write_word(&mut rom, code + 8, 0xe0c0_10b0);
+            write_word(&mut rom, data, address);
+            write_word(&mut rom, data + 4, value);
+        }
+        let mut gba = Gba::new(&rom).unwrap();
+        let mut pixels = [0; WIDTH * HEIGHT];
+        gba.step().unwrap();
+        for _ in 0..18 {
+            gba.step().unwrap();
+        }
+        assert!(gba.render_bitmap(&mut pixels));
+        assert_eq!(pixels[..3], [0x001f, 0x03e0, 0x4210]);
+        for _ in 0..3 {
+            gba.step().unwrap();
+        }
+        assert!(gba.render_bitmap(&mut pixels));
+        assert_eq!(pixels[..3], [0x03e0, 0x001f, 0x4210]);
+        for _ in 0..6 {
+            gba.step().unwrap();
+        }
+        assert!(gba.render_bitmap(&mut pixels));
+        assert_eq!(pixels[..2], [0x7c00, 0]);
+        assert_eq!(pixels[159], 0);
+        assert_eq!(pixels[160], 0x4210);
+        assert_eq!(pixels[127 * WIDTH], 0);
+        assert_eq!(pixels[128 * WIDTH], 0x4210);
+    }
+
+    #[test]
+    fn halfword_ram_mirrors_match_the_gba_memory_map() {
+        let mut rom = [0; 192];
+        rom[0xb2] = 0x96;
+        let mut gba = Gba::new(&rom).unwrap();
+        for (address, mirror) in [
+            (0x0200_0010, 0x0204_0010),
+            (0x0300_0010, 0x0300_8010),
+            (0x0601_0010, 0x0601_8010),
+        ] {
+            assert!(gba.write_halfword(address, 0xabcd));
+            assert_eq!(gba.read_halfword(mirror), Some(0xabcd));
+        }
     }
 }
