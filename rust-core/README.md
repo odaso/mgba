@@ -7,8 +7,9 @@ The translated code is distributed under the MPL-2.0. The crate uses
 `no_std` and has no native library or system dependencies.
 
 The current code implements the accumulator and CB-prefixed instruction data
-and flag operations from `src/sm83/isa-sm83.c`. The timed CPU execution engine,
-memory bus, cartridge controllers, video, and audio are still pending. The
+and flag operations from `src/sm83/isa-sm83.c`. The CPU now executes load, ALU, CB-prefixed and jump instructions, stack
+operations, interrupt entry, delayed interrupt enable, and HALT. The remaining
+opcodes, Game Boy memory bus, cartridge controllers, video, and audio are pending. The
 crate is not yet a ROM runner and is not wired into the running emulator.
 Game Boy Advance also requires a separate ARM7TDMI core and GBA peripherals.
 

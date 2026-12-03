@@ -9,6 +9,10 @@ pub trait Bus {
     fn read(&mut self, address: u16) -> u8;
     fn write(&mut self, address: u16, value: u8);
     fn idle(&mut self);
+
+    /// Enabled and requested interrupt lines, without consuming a cycle.
+    fn pending_interrupts(&self) -> u8;
+    fn acknowledge_interrupt(&mut self, line: u8);
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -18,6 +22,10 @@ pub struct Cpu {
     pub flags: Flags,
     /// B, C, D, E, H, L, unused, A in opcode register order.
     registers: [u8; 8],
+    ime: bool,
+    enable_ime_after_next_instruction: bool,
+    halted: bool,
+    halt_bug: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -78,9 +86,51 @@ impl Cpu {
         (self.flags.register() & mask != 0) == (code & 1 != 0)
     }
 
+    fn push(&mut self, bus: &mut impl Bus, value: u16) {
+        for byte in value.to_be_bytes() {
+            self.sp = self.sp.wrapping_sub(1);
+            bus.write(self.sp, byte);
+        }
+    }
+
+    fn pop(&mut self, bus: &mut impl Bus) -> u16 {
+        let low = bus.read(self.sp);
+        self.sp = self.sp.wrapping_add(1);
+        let high = bus.read(self.sp);
+        self.sp = self.sp.wrapping_add(1);
+        u16::from_le_bytes([low, high])
+    }
+
     pub fn step(&mut self, bus: &mut impl Bus) -> Result<(), UnsupportedOpcode> {
+        let pending = bus.pending_interrupts() & 0x1f;
+        if pending != 0 {
+            self.halted = false;
+            if self.ime {
+                let line = pending.trailing_zeros() as u8;
+                self.ime = false;
+                self.halt_bug = false;
+                self.enable_ime_after_next_instruction = false;
+                bus.idle();
+                bus.idle();
+                self.push(bus, self.pc);
+                bus.acknowledge_interrupt(line);
+                bus.idle();
+                self.pc = 0x40 + 8 * u16::from(line);
+                return Ok(());
+            }
+        }
+        if self.halted {
+            bus.idle();
+            return Ok(());
+        }
+
         let address = self.pc;
-        let opcode = self.fetch(bus);
+        let opcode = if core::mem::take(&mut self.halt_bug) {
+            bus.read(address)
+        } else {
+            self.fetch(bus)
+        };
+        let enable_ime = core::mem::take(&mut self.enable_ime_after_next_instruction);
         let src = usize::from(opcode & 7);
         let dest = usize::from((opcode >> 3) & 7);
         match opcode {
@@ -94,6 +144,29 @@ impl Cpu {
                     self.registers[pair * 2] = high;
                     self.registers[pair * 2 + 1] = low;
                 }
+            }
+            0x02 | 0x0a | 0x12 | 0x1a | 0x22 | 0x2a | 0x32 | 0x3a => {
+                let pair = usize::from((opcode >> 4).min(2)) * 2;
+                let address = u16::from_be_bytes([self.registers[pair], self.registers[pair + 1]]);
+                if opcode & 8 == 0 {
+                    bus.write(address, self.registers[7]);
+                } else {
+                    self.registers[7] = bus.read(address);
+                }
+                if opcode & 0x20 != 0 {
+                    let next = if opcode & 0x10 == 0 {
+                        address.wrapping_add(1)
+                    } else {
+                        address.wrapping_sub(1)
+                    };
+                    [self.registers[4], self.registers[5]] = next.to_be_bytes();
+                }
+            }
+            0x08 => {
+                let address = self.fetch_address(bus);
+                let [low, high] = self.sp.to_le_bytes();
+                bus.write(address, low);
+                bus.write(address.wrapping_add(1), high);
             }
             0x06 | 0x0e | 0x16 | 0x1e | 0x26 | 0x2e | 0x36 | 0x3e => {
                 let value = self.fetch(bus);
@@ -110,9 +183,40 @@ impl Cpu {
                 let value = self.read_operand(bus, src);
                 self.write_operand(bus, dest, value);
             }
+            0x76 => {
+                if !self.ime && bus.pending_interrupts() & 0x1f != 0 {
+                    self.halt_bug = true;
+                } else {
+                    self.halted = true;
+                }
+            }
             0x80..=0xbf => {
                 let value = self.read_operand(bus, src);
                 self.alu(dest, value);
+            }
+            0xc0 | 0xc8 | 0xc9 | 0xd0 | 0xd8 | 0xd9 => {
+                let conditional = opcode & 1 == 0;
+                if conditional {
+                    bus.idle();
+                }
+                if !conditional || self.condition((opcode >> 3) & 3) {
+                    self.pc = self.pop(bus);
+                    bus.idle();
+                    if opcode == 0xd9 {
+                        self.ime = true;
+                    }
+                }
+            }
+            0xc1 | 0xd1 | 0xe1 | 0xf1 => {
+                let pair = usize::from((opcode >> 4) & 3);
+                let [high, low] = self.pop(bus).to_be_bytes();
+                if pair == 3 {
+                    self.registers[7] = high;
+                    self.flags = Flags::from_register(low);
+                } else {
+                    self.registers[pair * 2] = high;
+                    self.registers[pair * 2 + 1] = low;
+                }
             }
             0xc2 | 0xc3 | 0xca | 0xd2 | 0xda => {
                 let target = self.fetch_address(bus);
@@ -120,6 +224,24 @@ impl Cpu {
                     bus.idle();
                     self.pc = target;
                 }
+            }
+            0xc4 | 0xcc | 0xcd | 0xd4 | 0xdc => {
+                let target = self.fetch_address(bus);
+                if opcode == 0xcd || self.condition((opcode >> 3) & 3) {
+                    bus.idle();
+                    self.push(bus, self.pc);
+                    self.pc = target;
+                }
+            }
+            0xc5 | 0xd5 | 0xe5 | 0xf5 => {
+                let pair = usize::from((opcode >> 4) & 3);
+                let bytes = if pair == 3 {
+                    [self.registers[7], self.flags.register()]
+                } else {
+                    [self.registers[pair * 2], self.registers[pair * 2 + 1]]
+                };
+                bus.idle();
+                self.push(bus, u16::from_be_bytes(bytes));
             }
             0xc6 | 0xce | 0xd6 | 0xde | 0xe6 | 0xee | 0xf6 | 0xfe => {
                 let value = self.fetch(bus);
@@ -135,8 +257,34 @@ impl Cpu {
                     self.write_operand(bus, index, value);
                 }
             }
+            0xc7 | 0xcf | 0xd7 | 0xdf | 0xe7 | 0xef | 0xf7 | 0xff => {
+                bus.idle();
+                self.push(bus, self.pc);
+                self.pc = u16::from(opcode & 0x38);
+            }
+            0xe0 | 0xe2 | 0xea | 0xf0 | 0xf2 | 0xfa => {
+                let address = match opcode & 0x0f {
+                    0 => 0xff00 | u16::from(self.fetch(bus)),
+                    2 => 0xff00 | u16::from(self.registers[1]),
+                    _ => self.fetch_address(bus),
+                };
+                if opcode & 0x10 == 0 {
+                    bus.write(address, self.registers[7]);
+                } else {
+                    self.registers[7] = bus.read(address);
+                }
+            }
             0xe9 => self.pc = self.hl(),
+            0xf9 => {
+                bus.idle();
+                self.sp = self.hl();
+            }
+            0xf3 => self.ime = false,
+            0xfb => self.enable_ime_after_next_instruction = !self.ime && !enable_ime,
             _ => return Err(UnsupportedOpcode { address, opcode }),
+        }
+        if enable_ime && opcode != 0xf3 {
+            self.ime = true;
         }
         Ok(())
     }
@@ -152,6 +300,7 @@ mod tests {
     struct TestBus {
         bytes: [u8; 16],
         accesses: Vec<(char, u16)>,
+        pending: u8,
     }
 
     impl Bus for TestBus {
@@ -165,6 +314,12 @@ mod tests {
         }
         fn idle(&mut self) {
             self.accesses.push(('i', 0));
+        }
+        fn pending_interrupts(&self) -> u8 {
+            self.pending
+        }
+        fn acknowledge_interrupt(&mut self, line: u8) {
+            self.pending &= !(1 << line);
         }
     }
 
@@ -187,5 +342,78 @@ mod tests {
         cpu.step(&mut bus).unwrap();
         assert_eq!(cpu.pc, 7);
         assert_eq!(bus.accesses, [('r', 5), ('r', 6)]);
+    }
+
+    #[test]
+    fn call_and_return_use_hardware_stack_order() {
+        let mut bus = TestBus::default();
+        bus.bytes[..5].copy_from_slice(&[0xcd, 4, 0, 0, 0xc9]);
+        let mut cpu = Cpu {
+            sp: 16,
+            ..Cpu::default()
+        };
+        cpu.step(&mut bus).unwrap();
+        assert_eq!((cpu.pc, cpu.sp), (4, 14));
+        assert_eq!(
+            bus.accesses,
+            [('r', 0), ('r', 1), ('r', 2), ('i', 0), ('w', 15), ('w', 14)]
+        );
+        assert_eq!(&bus.bytes[14..], &[3, 0]);
+        bus.accesses.clear();
+        cpu.step(&mut bus).unwrap();
+        assert_eq!((cpu.pc, cpu.sp), (3, 16));
+        assert_eq!(bus.accesses, [('r', 4), ('r', 14), ('r', 15), ('i', 0)]);
+    }
+
+    #[test]
+    fn ei_delays_interrupt_until_after_the_next_instruction() {
+        let mut bus = TestBus {
+            pending: 0b10100,
+            ..TestBus::default()
+        };
+        bus.bytes[0] = 0xfb;
+        let mut cpu = Cpu {
+            sp: 16,
+            ..Cpu::default()
+        };
+        cpu.step(&mut bus).unwrap();
+        cpu.step(&mut bus).unwrap();
+        assert_eq!(cpu.pc, 2);
+        bus.accesses.clear();
+        cpu.step(&mut bus).unwrap();
+        assert_eq!((cpu.pc, bus.pending), (0x50, 0b10000));
+        assert_eq!(&bus.bytes[14..], &[2, 0]);
+        assert_eq!(
+            bus.accesses,
+            [('i', 0), ('i', 0), ('w', 15), ('w', 14), ('i', 0)]
+        );
+    }
+
+    #[test]
+    fn halt_bug_reuses_opcode_address_for_immediate_operand() {
+        let mut bus = TestBus {
+            pending: 1,
+            ..TestBus::default()
+        };
+        bus.bytes[..3].copy_from_slice(&[0x76, 0x3e, 0x42]);
+        let mut cpu = Cpu::default();
+        cpu.step(&mut bus).unwrap();
+        cpu.step(&mut bus).unwrap();
+        assert_eq!(cpu.registers[7], 0x3e);
+        assert_eq!(cpu.pc, 2);
+    }
+
+    #[test]
+    fn hl_post_increment_and_decrement_use_address_before_change() {
+        let mut bus = TestBus::default();
+        bus.bytes[..7].copy_from_slice(&[0x21, 0x0a, 0, 0x3e, 0x42, 0x22, 0x3a]);
+        bus.bytes[11] = 0x61;
+        let mut cpu = Cpu::default();
+        for _ in 0..4 {
+            cpu.step(&mut bus).unwrap();
+        }
+        assert_eq!(bus.bytes[10], 0x42);
+        assert_eq!(cpu.registers[7], 0x61);
+        assert_eq!(cpu.hl(), 10);
     }
 }
