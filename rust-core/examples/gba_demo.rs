@@ -13,39 +13,34 @@ fn demo_rom() -> [u8; 1024] {
         .iter()
         .fold(0xe7u8, |sum, byte| sum.wrapping_sub(*byte));
 
-    // The ROM enables Mode 3 and uses a post-indexed STRH loop to fill VRAM.
-    // MOV picks one RGB15 color per stripe. SUBS/BNE count the pixels in each stripe.
-    let program: [u32; 22] = [
-        0xe59f_0048, // ldr r0, display_control
-        0xe59f_1048, // ldr r1, display_mode
-        0xe0c0_10b0, // strh r1, [r0], #0
-        0xe59f_0044, // ldr r0, vram
-        0xe3a0_101f, // mov r1, #$001f
-        0xe59f_2040, // ldr r2, stripe_pixels
-        0xe0c0_10b2, // loop: strh r1, [r0], #2
-        0xe252_2001, // subs r2, r2, #1
-        0x1aff_fffc, // bne loop
-        0xe3a0_1d1f, // mov r1, #$07c0
-        0xe59f_202c, // ldr r2, stripe_pixels
-        0xe0c0_10b2,
-        0xe252_2001,
-        0x1aff_fffc,
-        0xe3a0_1b1f, // mov r1, #$7c00
-        0xe59f_2018, // ldr r2, stripe_pixels
-        0xe0c0_10b2,
-        0xe252_2001,
-        0x1aff_fffc,
-        0xeaff_fffe, // b .
-        0x0400_0000,
-        0x0000_0403,
+    // ARM jumps into Thumb at $080000d0. Thumb draws the same three
+    // stripes as the ARM demo, then returns to the ARM loop at $080000cc.
+    let arm = [0xe59f_3000u32, 0xe12f_ff13, 0x0800_00d1, 0xeaff_fffe];
+    for (chunk, word) in rom[0xc0..0xd0].chunks_exact_mut(4).zip(arm) {
+        chunk.copy_from_slice(&word.to_le_bytes());
+    }
+    let thumb = [
+        0x4813u16, 0x4914, 0x8001, 0x4814, // enable Mode 3, then load VRAM base
+        0x4915, 0x4a14, 0x8001, 0x3002, 0x3a01, 0xd1fb, // red stripe
+        0x4913, 0x4a11, 0x8001, 0x3002, 0x3a01, 0xd1fb, // green stripe
+        0x4911, 0x4a0e, 0x8001, 0x3002, 0x3a01, 0xd1fb, // blue stripe
+        0x4b0f, 0x4718, // load ARM address and branch exchange
     ];
-    for (index, word) in program
-        .into_iter()
-        .chain([0x0600_0000, (WIDTH * HEIGHT / 3) as u32])
-        .enumerate()
-    {
-        let start = 0xc0 + index * 4;
-        rom[start..start + 4].copy_from_slice(&word.to_le_bytes());
+    for (chunk, instruction) in rom[0xd0..0x100].chunks_exact_mut(2).zip(thumb) {
+        chunk.copy_from_slice(&instruction.to_le_bytes());
+    }
+    let literals = [
+        0x0400_0000,
+        0x403,
+        0x0600_0000,
+        (WIDTH * HEIGHT / 3) as u32,
+        0x001f,
+        0x07c0,
+        0x7c00,
+        0x0800_00cc,
+    ];
+    for (chunk, literal) in rom[0x120..0x140].chunks_exact_mut(4).zip(literals) {
+        chunk.copy_from_slice(&literal.to_le_bytes());
     }
     rom
 }
@@ -55,14 +50,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     fs::create_dir_all(&folder)?;
     let rom = demo_rom();
     let mut gba = Gba::new(&rom)?;
-    for _ in 0..(WIDTH * HEIGHT * 3 + 32) {
+    for _ in 0..(WIDTH * HEIGHT * 4 + 32) {
         gba.step().map_err(|error| {
             format!(
-                "Unsupported ARM instruction {:08x} at {:08x}",
+                "Unsupported instruction {:08x} at {:08x}",
                 error.instruction, error.address,
             )
         })?;
     }
+    assert_eq!(gba.program_counter(), 0x0800_00cc);
     let frame = gba.framebuffer().ok_or("ROM did not enable Mode 3")?;
     for (stripe, color) in frame
         .chunks_exact(frame.len() / 3)
